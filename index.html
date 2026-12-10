@@ -3519,6 +3519,7 @@
                         <button class="btn btn-sm manager-only" style="background:#6366f1;color:white;border-color:#6366f1;" onclick="openManageSolicitudesModal(); closeHeaderMenu();"><i class="fas fa-link"></i> Solicitudes</button>
                         <button class="btn btn-sm btn-danger manager-only" onclick="eliminarBD(); closeHeaderMenu();"><i class="fas fa-database"></i> Eliminar BD</button>
                         <button class="btn btn-sm manager-only" style="background:#2563eb;color:white;border-color:#2563eb;" onclick="openAiConfigModal(); closeHeaderMenu();"><i class="fas fa-robot"></i> Configurar Asistente IA</button>
+                        <button class="btn btn-sm manager-only" style="background:#0f172a;color:white;border-color:#0f172a;" onclick="openChangeAdminPwdModal(); closeHeaderMenu();"><i class="fas fa-key"></i> Cambiar Contraseña</button>
                         <div class="menu-divider"></div>
                         <button class="btn btn-sm" style="color:var(--red);" onclick="logout(); closeHeaderMenu();"><i class="fas fa-sign-out-alt"></i> Salir</button>
                     </div>
@@ -4289,11 +4290,98 @@
         // ============================================================
         const SESSION_DURATION_MINUTES = 10;
         const SESSION_DURATION_MS = SESSION_DURATION_MINUTES * 60 * 1000;
-        const MANAGER_PASSWORD = 'ControlInterno2026';
         let isManager = false;
         let currentUser = null;
         let sessionTimerInterval = null;
         let sessionExpirationTime = null;
+        let currentAdminSessionVersion = null;
+        let preLoginSecurityChannel = null;
+
+        function validateAdminPasswordPolicy(pwd) {
+            const val = String(pwd || '');
+            return {
+                minLen: val.length >= 8,
+                hasUpper: /[A-Z]/.test(val),
+                hasLower: /[a-z]/.test(val),
+                hasSpecial: /[^A-Za-z0-9\s]/.test(val),
+                noSpaces: val.length > 0 && !/\s/.test(val),
+                get valid() {
+                    return this.minLen && this.hasUpper && this.hasLower && this.hasSpecial && this.noSpaces;
+                }
+            };
+        }
+
+        async function checkAdminConfigured() {
+            try {
+                const { data: res, error } = await supabaseClient.rpc('is_admin_configured');
+                if (error) throw error;
+                return res || { configured: false, session_version: 0 };
+            } catch (e) {
+                console.warn('[AdminAuth] Error verificando configuración inicial:', e);
+                return { configured: true, session_version: 0, error: true };
+            }
+        }
+
+        async function verifyAdminPassword(inputPassword) {
+            try {
+                const { data: res, error } = await supabaseClient.rpc('verify_admin_password', {
+                    input_password: String(inputPassword || '')
+                });
+                if (error) throw error;
+                return res || { valid: false };
+            } catch (e) {
+                console.error('[AdminAuth] Error verificando contraseña:', e);
+                return { valid: false, error: true };
+            }
+        }
+
+        async function forceKickAdminSession(reasonMsg) {
+            if (!isManager) return;
+            teardownRealtimeSync();
+            isManager = false;
+            currentUser = null;
+            currentAdminSessionVersion = null;
+            sharedView = null;
+            generalViewActive = false;
+            document.body.classList.remove('shared-view');
+            clearSession();
+            document.querySelectorAll('.modal-overlay.active').forEach(m => m.classList.remove('active'));
+            document.querySelectorAll('.password-modal').forEach(m => m.remove());
+            const appEl = document.getElementById('appContainer');
+            if (appEl) appEl.style.display = 'none';
+            if (!document.getElementById('loginOverlay')) {
+                showLogin();
+            }
+            showToast(reasonMsg || 'La contraseña del administrador fue modificada en otro dispositivo. Vuelva a iniciar sesión.', 'warning', 4500);
+        }
+
+        function setupPreLoginSecurityWatcher() {
+            if (preLoginSecurityChannel) {
+                try { supabaseClient.removeChannel(preLoginSecurityChannel); } catch (e) {}
+                preLoginSecurityChannel = null;
+            }
+            preLoginSecurityChannel = supabaseClient
+                .channel('admin-security-prelogin')
+                .on('postgres_changes', {
+                    event: '*',
+                    schema: 'public',
+                    table: 'admin_security'
+                }, (payload) => {
+                    const row = payload && payload.new;
+                    if (row && row.id === 1 && document.getElementById('setupAdminPwdModal')) {
+                        document.getElementById('setupAdminPwdModal').remove();
+                        showToast('El administrador ya fue configurado en otro dispositivo.', 'info', 3000);
+                    }
+                })
+                .subscribe();
+        }
+
+        function teardownPreLoginSecurityWatcher() {
+            if (preLoginSecurityChannel) {
+                try { supabaseClient.removeChannel(preLoginSecurityChannel); } catch (e) {}
+                preLoginSecurityChannel = null;
+            }
+        }
 
 
         // ============================================================
@@ -5109,7 +5197,8 @@
                 confirmText: 'Continuar'
             });
             if (pwd === null) return;
-            if (pwd !== MANAGER_PASSWORD) {
+            const authCheck = await verifyAdminPassword(pwd);
+            if (!authCheck.valid) {
                 showToast('Contraseña incorrecta', 'delete');
                 return;
             }
@@ -5916,12 +6005,13 @@
             });
         }
 
-        function saveSession(role, isManagerValue, sharedViewId = null) {
+        function saveSession(role, isManagerValue, sharedViewId = null, adminSessionVersion = null) {
             localStorage.setItem('matriz_session', JSON.stringify({
                 role,
                 isManager: isManagerValue,
                 expiration: Date.now() + SESSION_DURATION_MS,
-                sharedViewId: sharedViewId || (sharedView && sharedView.id) || null
+                sharedViewId: sharedViewId || (sharedView && sharedView.id) || null,
+                adminSessionVersion: adminSessionVersion != null ? adminSessionVersion : currentAdminSessionVersion
             }));
         }
 
@@ -6138,10 +6228,14 @@
             setTimeout(updateActiveCard, 80);
             let isLoggingIn = false;
 
-            async function performLogin(role, isManagerValue) {
+            async function performLogin(role, isManagerValue, adminVersion = null) {
                 isLoggingIn = true;
                 try {
-                    saveSession(role, isManagerValue);
+                    teardownPreLoginSecurityWatcher();
+                    if (isManagerValue && adminVersion != null) {
+                        currentAdminSessionVersion = adminVersion;
+                    }
+                    saveSession(role, isManagerValue, null, currentAdminSessionVersion);
                     startSessionTimer(Date.now() + SESSION_DURATION_MS);
                     isManager = isManagerValue;
                     currentUser = role;
@@ -6227,17 +6321,34 @@
                     input.addEventListener('paste', () => setTimeout(updateManagerSpaceHint, 0));
                 }
                 let isProcessing = false;
-                const doLogin = () => {
+                const doLogin = async () => {
                     if (isProcessing || isLoggingIn) return;
+                    if (!input.value) {
+                        errorDiv.textContent = 'Ingrese la contraseña';
+                        input.focus();
+                        return;
+                    }
                     isProcessing = true;
-                    if (input.value === MANAGER_PASSWORD) {
+                    const confirmBtn = modal.querySelector('#confirmPassword');
+                    const prevLabel = confirmBtn ? confirmBtn.textContent : 'Acceder';
+                    if (confirmBtn) { confirmBtn.disabled = true; confirmBtn.textContent = 'Verificando...'; }
+                    const authRes = await verifyAdminPassword(input.value);
+                    if (authRes && authRes.not_configured) {
+                        if (confirmBtn) { confirmBtn.disabled = false; confirmBtn.textContent = prevLabel; }
+                        isProcessing = false;
+                        modal.remove();
+                        showInitialAdminSetupModal();
+                        return;
+                    }
+                    if (authRes && authRes.valid) {
                         isLoggingIn = true;
                         modal.remove();
                         document.querySelectorAll('.password-modal').forEach(m => m.remove());
                         document.getElementById('loginOverlay')?.remove();
-                        performLogin('Control Interno', true);
+                        performLogin('Control Interno', true, authRes.session_version);
                     } else {
-                        errorDiv.textContent = 'Contraseña incorrecta';
+                        if (confirmBtn) { confirmBtn.disabled = false; confirmBtn.textContent = prevLabel; }
+                        errorDiv.textContent = authRes && authRes.error ? 'Error de conexión con Supabase' : 'Contraseña incorrecta';
                         input.value = '';
                         input.focus();
                         input.style.border = '2px solid #dc2626';
@@ -6291,8 +6402,28 @@
         }
 
         async function initializeApp() {
+            const adminStatus = await checkAdminConfigured();
+            if (!adminStatus.configured) {
+                clearSession();
+                showLogin();
+                setupPreLoginSecurityWatcher();
+                showInitialAdminSetupModal();
+                return;
+            }
             const session = getStoredSession();
             if (session) {
+                if (session.isManager) {
+                    const remoteVer = Number(adminStatus.session_version) || 0;
+                    const localVer = Number(session.adminSessionVersion) || 0;
+                    if (!localVer || (remoteVer && localVer !== remoteVer)) {
+                        clearSession();
+                        showLogin();
+                        setupPreLoginSecurityWatcher();
+                        showToast('La contraseña del administrador cambió. Inicie sesión nuevamente.', 'warning', 4000);
+                        return;
+                    }
+                    currentAdminSessionVersion = localVer;
+                }
                 currentUser = session.role;
                 isManager = session.isManager;
                 sharedView = null;
@@ -6324,6 +6455,7 @@
                 try { window.MatrizAI && MatrizAI.syncFab(); } catch (e) {}
             } else {
                 showLogin();
+                setupPreLoginSecurityWatcher();
             }
         }
 
@@ -6826,6 +6958,18 @@
                     schema: 'public',
                     table: 'meta'
                 }, handleRealtimeChange)
+                .on('postgres_changes', {
+                    event: '*',
+                    schema: 'public',
+                    table: 'admin_security'
+                }, (payload) => {
+                    const row = payload && payload.new;
+                    if (!row || row.id !== 1) return;
+                    const newVer = Number(row.session_version) || 0;
+                    if (isManager && currentAdminSessionVersion != null && newVer !== Number(currentAdminSessionVersion)) {
+                        forceKickAdminSession('La contraseña del administrador fue actualizada en otro dispositivo. Sesión cerrada.');
+                    }
+                })
                 .subscribe((status) => {
                     if (status === 'SUBSCRIBED') {
                         console.log('[Realtime] Conectado – sincronización en vivo activa');
@@ -7518,9 +7662,14 @@ function loadRequiredFieldsLocal() {
             document.getElementById('reqPasswordModal').classList.remove('active');
         }
 
-        function confirmReqPassword() {
+        async function confirmReqPassword() {
             const pwd = document.getElementById('reqConfigPassword').value;
-            if (pwd === MANAGER_PASSWORD || pwd === 'ControlInterno2026') {
+            if (!pwd) {
+                document.getElementById('reqPassError').textContent = 'Ingrese la contraseña';
+                return;
+            }
+            const authCheck = await verifyAdminPassword(pwd);
+            if (authCheck.valid) {
                 closeReqPasswordModal();
                 showRequiredFieldsConfig();
             } else {
@@ -10562,7 +10711,8 @@ function getFilteredData() {
                 confirmText: confirmText
             });
             if (pwd === null) return false;
-            if (pwd !== MANAGER_PASSWORD) {
+            const authCheck = await verifyAdminPassword(pwd);
+            if (!authCheck.valid) {
                 showToast('Contraseña incorrecta. No se eliminó nada', 'delete');
                 return false;
             }
@@ -11945,5 +12095,240 @@ function getFilteredData() {
         </div>
     </div>
 
+
+    <!-- Modal: Cambiar Contraseña Administrador (Control Interno) -->
+    <div class="modal-overlay" id="changeAdminPwdModal" onclick="if(event.target===this)closeChangeAdminPwdModal()">
+        <div class="modal" style="max-width:420px;width:100%;" onclick="event.stopPropagation()">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+                <h3 style="font-size:15px;margin:0;"><i class="fas fa-key" style="color:var(--blue);"></i> Cambiar contraseña de Administrador</h3>
+                <button type="button" class="btn btn-sm" onclick="closeChangeAdminPwdModal()"><i class="fas fa-times"></i></button>
+            </div>
+            <p style="font-size:11.5px;color:var(--text-secondary);margin-bottom:12px;">
+                Se guardará encriptada en Supabase. Al cambiarla, cualquier otra sesión activa de Control Interno en otros dispositivos será cerrada automáticamente.
+            </p>
+            <label style="font-size:11px;font-weight:600;display:block;margin-bottom:4px;">Contraseña actual</label>
+            <div class="pwd-field-wrap" style="margin-top:0;margin-bottom:10px;">
+                <input type="password" id="adminCurrentPwd" placeholder="Contraseña actual" autocomplete="current-password">
+                <button type="button" class="pwd-toggle-btn" onclick="toggleAdminFieldVisibility('adminCurrentPwd', this)" title="Mostrar/Ocultar"><i class="fas fa-eye"></i></button>
+            </div>
+
+            <label style="font-size:11px;font-weight:600;display:block;margin-bottom:4px;">Nueva contraseña</label>
+            <div class="pwd-field-wrap" style="margin-top:0;margin-bottom:8px;">
+                <input type="password" id="adminNewPwd" placeholder="Mín. 8 caracteres, Mayús, Minús, Especial" autocomplete="new-password" oninput="updateAdminPwdRulesUI('adminNewPwd', 'changePwdRulesBox')">
+                <button type="button" class="pwd-toggle-btn" onclick="toggleAdminFieldVisibility('adminNewPwd', this)" title="Mostrar/Ocultar"><i class="fas fa-eye"></i></button>
+            </div>
+
+            <label style="font-size:11px;font-weight:600;display:block;margin-bottom:4px;">Confirmar nueva contraseña</label>
+            <div class="pwd-field-wrap" style="margin-top:0;margin-bottom:10px;">
+                <input type="password" id="adminConfirmNewPwd" placeholder="Repita la nueva contraseña" autocomplete="new-password">
+                <button type="button" class="pwd-toggle-btn" onclick="toggleAdminFieldVisibility('adminConfirmNewPwd', this)" title="Mostrar/Ocultar"><i class="fas fa-eye"></i></button>
+            </div>
+
+            <div id="changePwdRulesBox" style="background:var(--bg-secondary);border:1px solid var(--border-color);border-radius:10px;padding:8px 10px;font-size:11px;margin-bottom:10px;line-height:1.55;">
+                <div data-rule="minLen"><i class="fas fa-circle" style="font-size:8px;margin-right:6px;"></i>Mínimo 8 caracteres</div>
+                <div data-rule="hasUpper"><i class="fas fa-circle" style="font-size:8px;margin-right:6px;"></i>Al menos una letra mayúscula (A-Z)</div>
+                <div data-rule="hasLower"><i class="fas fa-circle" style="font-size:8px;margin-right:6px;"></i>Al menos una letra minúscula (a-z)</div>
+                <div data-rule="hasSpecial"><i class="fas fa-circle" style="font-size:8px;margin-right:6px;"></i>Al menos un carácter especial (!@#$%...)</div>
+                <div data-rule="noSpaces"><i class="fas fa-circle" style="font-size:8px;margin-right:6px;"></i>Sin espacios en blanco</div>
+            </div>
+
+            <div id="changeAdminPwdError" style="color:var(--red);font-size:11.5px;min-height:16px;margin-bottom:8px;"></div>
+
+            <div style="display:flex;gap:8px;justify-content:flex-end;">
+                <button type="button" class="btn btn-sm" onclick="closeChangeAdminPwdModal()">Cancelar</button>
+                <button type="button" class="btn btn-sm btn-primary" id="btnSaveAdminPwd" onclick="submitChangeAdminPassword()"><i class="fas fa-shield-alt"></i> Actualizar contraseña</button>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        function toggleAdminFieldVisibility(inputId, btn) {
+            const inp = document.getElementById(inputId);
+            if (!inp) return;
+            const isHidden = inp.type === 'password';
+            inp.type = isHidden ? 'text' : 'password';
+            const icon = btn && btn.querySelector('i');
+            if (icon) icon.className = isHidden ? 'fas fa-eye-slash' : 'fas fa-eye';
+            inp.focus();
+        }
+
+        function updateAdminPwdRulesUI(inputId, boxId) {
+            const inp = document.getElementById(inputId);
+            const box = document.getElementById(boxId);
+            if (!inp || !box) return;
+            const rules = validateAdminPasswordPolicy(inp.value);
+            ['minLen', 'hasUpper', 'hasLower', 'hasSpecial', 'noSpaces'].forEach(key => {
+                const row = box.querySelector(`[data-rule="${key}"]`);
+                if (!row) return;
+                const ok = !!rules[key];
+                row.style.color = ok ? '#16a34a' : 'var(--text-secondary)';
+                const ic = row.querySelector('i');
+                if (ic) ic.className = ok ? 'fas fa-check-circle' : 'fas fa-circle';
+            });
+        }
+
+        function showInitialAdminSetupModal() {
+            const existing = document.getElementById('setupAdminPwdModal');
+            if (existing) existing.remove();
+            const modal = document.createElement('div');
+            modal.className = 'password-modal';
+            modal.id = 'setupAdminPwdModal';
+            modal.style.zIndex = '5300';
+            modal.innerHTML = `
+                <div class="password-modal-content" style="max-width:410px;text-align:left;">
+                    <div style="text-align:center;margin-bottom:10px;">
+                        <h3 style="margin-bottom:4px;"><i class="fas fa-user-shield"></i> Configuración Inicial</h3>
+                        <p style="margin-bottom:0;">Cree la contraseña maestra de <strong>Control Interno</strong>. Se guardará encriptada en Supabase.</p>
+                    </div>
+                    <label style="font-size:11px;font-weight:600;color:#334155;display:block;margin-bottom:4px;">Nueva contraseña de Administrador</label>
+                    <div class="pwd-field-wrap" style="margin-top:0;margin-bottom:8px;">
+                        <input type="password" id="setupAdminPwdInput" placeholder="Nueva contraseña segura" autocomplete="new-password" oninput="updateAdminPwdRulesUI('setupAdminPwdInput', 'setupPwdRulesBox')">
+                        <button type="button" class="pwd-toggle-btn" onclick="toggleAdminFieldVisibility('setupAdminPwdInput', this)" title="Mostrar/Ocultar"><i class="fas fa-eye"></i></button>
+                    </div>
+                    <label style="font-size:11px;font-weight:600;color:#334155;display:block;margin-bottom:4px;">Confirmar contraseña</label>
+                    <div class="pwd-field-wrap" style="margin-top:0;margin-bottom:10px;">
+                        <input type="password" id="setupAdminPwdConfirm" placeholder="Confirmar contraseña" autocomplete="new-password">
+                        <button type="button" class="pwd-toggle-btn" onclick="toggleAdminFieldVisibility('setupAdminPwdConfirm', this)" title="Mostrar/Ocultar"><i class="fas fa-eye"></i></button>
+                    </div>
+                    <div id="setupPwdRulesBox" style="background:#f8fafc;border:1px solid #cbd5e1;border-radius:12px;padding:8px 12px;font-size:11px;color:#475569;margin-bottom:10px;line-height:1.55;">
+                        <div data-rule="minLen"><i class="fas fa-circle" style="font-size:8px;margin-right:6px;"></i>Mínimo 8 caracteres</div>
+                        <div data-rule="hasUpper"><i class="fas fa-circle" style="font-size:8px;margin-right:6px;"></i>Al menos una mayúscula (A-Z)</div>
+                        <div data-rule="hasLower"><i class="fas fa-circle" style="font-size:8px;margin-right:6px;"></i>Al menos una minúscula (a-z)</div>
+                        <div data-rule="hasSpecial"><i class="fas fa-circle" style="font-size:8px;margin-right:6px;"></i>Al menos un carácter especial (!@#$%...)</div>
+                        <div data-rule="noSpaces"><i class="fas fa-circle" style="font-size:8px;margin-right:6px;"></i>Sin espacios en blanco</div>
+                    </div>
+                    <div id="setupAdminPwdError" class="error-msg-pass" style="text-align:center;margin-bottom:10px;"></div>
+                    <div class="password-modal-buttons">
+                        <button type="button" class="btn-confirm" id="btnConfirmInitialAdminSetup" style="width:100%;">Guardar y continuar</button>
+                    </div>
+                </div>`;
+            document.body.appendChild(modal);
+            modal.addEventListener('keydown', e => e.stopPropagation());
+            const inp1 = modal.querySelector('#setupAdminPwdInput');
+            const inp2 = modal.querySelector('#setupAdminPwdConfirm');
+            const errEl = modal.querySelector('#setupAdminPwdError');
+            const btnSave = modal.querySelector('#btnConfirmInitialAdminSetup');
+
+            const doSetup = async () => {
+                errEl.textContent = '';
+                const p1 = inp1.value;
+                const p2 = inp2.value;
+                const check = validateAdminPasswordPolicy(p1);
+                if (!check.valid) {
+                    errEl.textContent = 'La contraseña no cumple con todos los requisitos de seguridad.';
+                    inp1.focus();
+                    return;
+                }
+                if (p1 !== p2) {
+                    errEl.textContent = 'Las contraseñas no coinciden.';
+                    inp2.focus();
+                    return;
+                }
+                btnSave.disabled = true;
+                btnSave.textContent = 'Encriptando y guardando...';
+                try {
+                    const { data: res, error } = await supabaseClient.rpc('setup_initial_admin_password', {
+                        new_password: p1
+                    });
+                    if (error) throw error;
+                    if (!res || !res.ok) {
+                        errEl.textContent = (res && res.error) || 'No se pudo configurar la contraseña.';
+                        btnSave.disabled = false;
+                        btnSave.textContent = 'Guardar y continuar';
+                        return;
+                    }
+                    modal.remove();
+                    showToast('Contraseña de Administrador configurada y encriptada correctamente.', 'success', 3500);
+                } catch (e) {
+                    console.error('[SetupAdmin]', e);
+                    errEl.textContent = 'Error al conectar con Supabase. Verifique que ejecutó el script SQL.';
+                    btnSave.disabled = false;
+                    btnSave.textContent = 'Guardar y continuar';
+                }
+            };
+
+            btnSave.onclick = doSetup;
+            [inp1, inp2].forEach(el => el.addEventListener('keydown', e => {
+                if (e.key === 'Enter') { e.preventDefault(); doSetup(); }
+            }));
+            setTimeout(() => inp1.focus(), 50);
+        }
+
+        function openChangeAdminPwdModal() {
+            if (!isManager) return;
+            document.getElementById('adminCurrentPwd').value = '';
+            document.getElementById('adminNewPwd').value = '';
+            document.getElementById('adminConfirmNewPwd').value = '';
+            document.getElementById('changeAdminPwdError').textContent = '';
+            updateAdminPwdRulesUI('adminNewPwd', 'changePwdRulesBox');
+            document.getElementById('changeAdminPwdModal').classList.add('active');
+            setTimeout(() => document.getElementById('adminCurrentPwd').focus(), 50);
+        }
+
+        function closeChangeAdminPwdModal() {
+            document.getElementById('changeAdminPwdModal')?.classList.remove('active');
+        }
+
+        async function submitChangeAdminPassword() {
+            if (!isManager) return;
+            const cur = document.getElementById('adminCurrentPwd').value;
+            const nextPwd = document.getElementById('adminNewPwd').value;
+            const confPwd = document.getElementById('adminConfirmNewPwd').value;
+            const errEl = document.getElementById('changeAdminPwdError');
+            const btn = document.getElementById('btnSaveAdminPwd');
+            errEl.textContent = '';
+
+            if (!cur) {
+                errEl.textContent = 'Ingrese su contraseña actual.';
+                document.getElementById('adminCurrentPwd').focus();
+                return;
+            }
+            const policy = validateAdminPasswordPolicy(nextPwd);
+            if (!policy.valid) {
+                errEl.textContent = 'La nueva contraseña no cumple los requisitos de seguridad.';
+                document.getElementById('adminNewPwd').focus();
+                return;
+            }
+            if (nextPwd !== confPwd) {
+                errEl.textContent = 'La confirmación no coincide con la nueva contraseña.';
+                document.getElementById('adminConfirmNewPwd').focus();
+                return;
+            }
+            if (cur === nextPwd) {
+                errEl.textContent = 'La nueva contraseña debe ser diferente a la actual.';
+                document.getElementById('adminNewPwd').focus();
+                return;
+            }
+
+            btn.disabled = true;
+            const origText = btn.innerHTML;
+            btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Guardando...';
+
+            try {
+                const { data: res, error } = await supabaseClient.rpc('change_admin_password', {
+                    current_password: cur,
+                    new_password: nextPwd
+                });
+                if (error) throw error;
+                if (!res || !res.ok) {
+                    errEl.textContent = (res && res.error) || 'No se pudo actualizar la contraseña.';
+                    btn.disabled = false;
+                    btn.innerHTML = origText;
+                    return;
+                }
+                // Actualizar versión local para no expulsar esta sesión actual
+                currentAdminSessionVersion = Number(res.session_version) || currentAdminSessionVersion;
+                saveSession(currentUser, true, null, currentAdminSessionVersion);
+                closeChangeAdminPwdModal();
+                showToast('Contraseña actualizada. Las sesiones activas en otros dispositivos han sido cerradas.', 'success', 4000);
+            } catch (e) {
+                console.error('[ChangeAdminPwd]', e);
+                errEl.textContent = 'Error al guardar en Supabase.';
+            } finally {
+                btn.disabled = false;
+                btn.innerHTML = origText;
+            }
+        }
+    </script>
 </body>
 </html>
